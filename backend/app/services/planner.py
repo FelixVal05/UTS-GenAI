@@ -43,7 +43,7 @@ ATURAN:
 - skill_gaps hanya diisi jika ada DATA LOWONGAN. Jika tidak ada, isi [].
 - Status "terbukti" HANYA jika skill itu benar-benar tertulis di CV atau terlihat di data GitHub. Jangan mengarang.
 - Jika sebuah skill hanya disebut di daftar skill CV tanpa proyek/repo yang memakainya, status maksimal "sebagian", bukan "terbukti".
-- Verifikasi klaim HANYA dari data GitHub yang diberikan. Jika tidak ada data, status = "unverified".
+- Verifikasi klaim HANYA dari data GitHub yang diberikan. Manfaatkan `inspected_files` dan `detected_dependencies` dari HASIL GITHUB TOOL untuk memverifikasi library/framework secara spesifik (misal menyebut "di package.json tidak ditemukan Redux" atau "ditemukan fastapi di requirements.txt"). Jika tidak ada data, status = "unverified".
 - 4 sampai 6 topik, urut dari pembuka sampai penutup. Jika ada lowongan, prioritaskan topik yang menguji skill gap
   dan syarat wajib lowongan secara teknis dan spesifik.
 - Pertanyaan harus spesifik ke isi CV dan lowongan, dalam bahasa yang sama dengan sesi.
@@ -83,13 +83,14 @@ def _parse_json(text: str) -> dict:
     raise ValueError(f"Gagal mem-parse JSON dari teks LLM: {text[:200]}...")
 
 
-def extract_job(job_text: str) -> dict:
+def extract_job(job_text: str, preferred_provider: str = "auto") -> dict:
     """Langkah 1: ubah teks lowongan mentah jadi JSON terstruktur. Tidak pernah raise."""
     try:
         text, _ = llm.chat(
             JOB_SYSTEM,
             [{"role": "user", "content": job_text[:6000]}],
             temperature=0.1,
+            preferred_provider=preferred_provider,
         )
         return _parse_json(text)
     except Exception as e:
@@ -100,11 +101,12 @@ def build_plan(session) -> dict:
     """Jalankan Planner Agent. Tidak pernah raise: kalau gagal, balikin plan kosong."""
     job_text = (session.job_text or "").strip()
     cv_text = (session.cv_text or "").strip()
+    pref = getattr(session, "llm_provider", "auto") or "auto"
 
     def _job():
         if not job_text:
             return None
-        j = extract_job(session.job_text)
+        j = extract_job(session.job_text, preferred_provider=pref)
         if j and not j.get("error") and not j.get("must_have") and not j.get("tech_stack"):
             j["error"] = "Syarat/deskripsi lowongan tidak ditemukan dari URL. Silakan gunakan fitur tempel teks lowongan secara manual."
         return j
@@ -116,15 +118,21 @@ def build_plan(session) -> dict:
             return {"found": False, "repos": [], "errors": [f"GitHub tool gagal: {e}"]}
 
     def _sim():
+        score = None
         if cv_text and job_text:
-            return semantic.compute_similarity(session.cv_text, session.job_text)
-        return None
+            score = semantic.compute_similarity(session.cv_text, session.job_text)
+        try:
+            semantic.index_session_knowledge(str(session.id), cv_text, job_text)
+        except Exception as e:
+            print(f"[planner] index_session_knowledge dilewati: {e}")
+        return score
 
     # Tiga langkah independen dijalankan paralel
     with ThreadPoolExecutor(max_workers=3) as ex:
         f_job, f_gh, f_sim = ex.submit(_job), ex.submit(_gh), ex.submit(_sim)
         job, gh, cv_job_match_score = f_job.result(), f_gh.result(), f_sim.result()
 
+    vec_status = semantic.qdrant_status()
     job_ok = bool(job) and not job.get("error")
     cv = (session.cv_text or "").strip() or "(tidak ada CV)"
     user_msg = f"""SKENARIO: {session.scenario}
@@ -140,20 +148,25 @@ DATA LOWONGAN (JSON):
 {json.dumps(job, ensure_ascii=False) if job_ok else "(tidak ada data lowongan)"}
 
 HASIL GITHUB TOOL (JSON):
-{json.dumps(gh, ensure_ascii=False)[:6000]}
+{json.dumps(gh, ensure_ascii=False)[:8000]}
 """
     try:
         text, provider = llm.chat(
-            PLAN_SYSTEM, [{"role": "user", "content": user_msg}], temperature=0.3
+            PLAN_SYSTEM,
+            [{"role": "user", "content": user_msg}],
+            temperature=0.3,
+            preferred_provider=pref,
         )
         plan = _parse_json(text)
     except Exception as e:
         return {"topics": [], "claims": [], "skill_gaps": [], "probing": [],
                 "error": f"Planner gagal: {e}", "github": gh, "job": job,
-                "semantic_match_score": cv_job_match_score}
+                "semantic_match_score": cv_job_match_score,
+                "vector_store": vec_status}
 
     plan["github"] = gh
     plan["job"] = job
     plan["planner_llm"] = provider
     plan["semantic_match_score"] = cv_job_match_score
+    plan["vector_store"] = vec_status
     return plan

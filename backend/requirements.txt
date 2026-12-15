@@ -17,3 +17,4 @@ numpy
 fastembed
 beautifulsoup4
 json_repair
+qdrant-client

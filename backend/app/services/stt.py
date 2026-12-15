@@ -2,7 +2,7 @@ from groq import Groq
 
 from ..config import settings
 
-_groq = Groq(api_key=settings.groq_api_key) if settings.groq_api_key else None
+_groq = Groq(api_key=settings.groq_api_key, timeout=20.0) if settings.groq_api_key else None
 
 WHISPER_MODEL = settings.groq_stt_model
 

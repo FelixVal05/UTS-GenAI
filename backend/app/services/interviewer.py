@@ -29,6 +29,18 @@ def _plan_block(plan: dict | None) -> str:
     if probing:
         lines.append("PERTANYAAN PROBING (klaim/skill yang belum terbukti):")
         lines.extend(f"- {p}" for p in probing[:4])
+    gh = plan.get("github") or {}
+    inspected_lines = []
+    for repo in (gh.get("repos") or [])[:4]:
+        files = repo.get("inspected_files") or []
+        deps = repo.get("detected_dependencies") or []
+        if files or deps:
+            f_str = ", ".join(files) if files else "-"
+            d_str = ", ".join(deps[:10]) if deps else "-"
+            inspected_lines.append(f"- {repo.get('name')}: manifest [{f_str}] | deps: {d_str}")
+    if inspected_lines:
+        lines.append("BUKTI DEPENDENSI & KODE NYATA (gunakan untuk probing teknis alami, jangan sebut mengecek GitHub):")
+        lines.extend(inspected_lines)
     return "\n".join(lines)
 
 

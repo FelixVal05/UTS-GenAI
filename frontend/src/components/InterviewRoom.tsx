@@ -9,6 +9,10 @@ import {
   ArrowUpRight,
   Loader2,
   Zap,
+  Keyboard,
+  Send,
+  CheckCircle2,
+  AlertCircle,
 } from 'lucide-react';
 import {
   CandidateCV,
@@ -18,7 +22,14 @@ import {
   InterviewerPersona,
   JobProfile,
 } from '../types.ts';
-import { BackendPlan, BackendTurn, submitTurn, finishInterview, BackendReport } from '../services/api.ts';
+import {
+  BackendPlan,
+  BackendTurn,
+  submitTurn,
+  submitTextTurn,
+  finishInterview,
+  BackendReport,
+} from '../services/api.ts';
 import {
   cleanSpokenText,
 } from '../utils/voice-synthesizer.ts';
@@ -63,6 +74,16 @@ export const InterviewRoom: React.FC<InterviewRoomProps> = ({
   const [sessionTimer, setSessionTimer] = useState(0);
   const [audioMuted, setAudioMuted] = useState(false);
   const [isFinishing, setIsFinishing] = useState(false);
+  const [micPermission, setMicPermission] = useState<
+    'unknown' | 'prompt' | 'granted' | 'denied' | 'unsupported'
+  >('unknown');
+  const [isTestingMic, setIsTestingMic] = useState(false);
+  const [micNotice, setMicNotice] = useState<{
+    type: 'info' | 'warn' | 'error';
+    text: string;
+  } | null>(null);
+  const [showTextFallback, setShowTextFallback] = useState(false);
+  const [textAnswer, setTextAnswer] = useState('');
 
   // Penentuan nama kandidat dan posisi pekerjaan secara dinamis (bebas dari hardcode)
   const resolvedCandidateName = extractCandidateName(
@@ -104,6 +125,99 @@ export const InterviewRoom: React.FC<InterviewRoomProps> = ({
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const animFrameRef = useRef<number | null>(null);
+
+  // Race-condition guards & latest callback refs for PTT
+  const isHoldingRef = useRef<boolean>(false);
+  const isStartingRef = useRef<boolean>(false);
+  const isRecordingRef = useRef<boolean>(false);
+  const recordingStartedAtRef = useRef<number>(0);
+  const agentStateRef = useRef<AgentState>(agentState);
+  agentStateRef.current = agentState;
+
+  const startRecordingRef = useRef<() => void>(() => {});
+  const stopRecordingRef = useRef<() => void>(() => {});
+
+  // Pre-flight check status izin mikrofon browser
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setMicPermission('unsupported');
+      return;
+    }
+
+    let permStatus: PermissionStatus | null = null;
+    let active = true;
+
+    if (navigator.permissions?.query) {
+      navigator.permissions
+        .query({ name: 'microphone' as PermissionName })
+        .then((status) => {
+          if (!active) return;
+          permStatus = status;
+          setMicPermission(status.state);
+          status.onchange = () => {
+            if (active) setMicPermission(status.state);
+          };
+        })
+        .catch(() => {
+          if (active) setMicPermission('prompt');
+        });
+    } else {
+      setMicPermission('prompt');
+    }
+
+    return () => {
+      active = false;
+      if (permStatus) {
+        permStatus.onchange = null;
+      }
+    };
+  }, []);
+
+  // Auto-clear info/warn notices after 5s
+  useEffect(() => {
+    if (!micNotice || micNotice.type === 'error') return;
+    const t = setTimeout(() => setMicNotice(null), 5000);
+    return () => clearTimeout(t);
+  }, [micNotice]);
+
+  const handleActivateMic = async () => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setMicPermission('unsupported');
+      setMicNotice({
+        type: 'error',
+        text: 'Browser Anda tidak mendukung perekaman audio. Silakan gunakan Mode Ketik di bawah.',
+      });
+      return;
+    }
+
+    setIsTestingMic(true);
+    setMicNotice(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream.getTracks().forEach((track) => track.stop());
+      setMicPermission('granted');
+      setMicNotice({
+        type: 'info',
+        text: 'Mikrofon aktif dan siap digunakan untuk Push-to-Talk.',
+      });
+    } catch (err: any) {
+      const name = err?.name || '';
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        setMicPermission('denied');
+        setMicNotice({
+          type: 'error',
+          text: 'Izin mikrofon ditolak browser. Aktifkan izin mic di ikon gembok/alamat URL, atau gunakan Mode Ketik (Fallback).',
+        });
+      } else {
+        setMicNotice({
+          type: 'error',
+          text: `Gagal mengaktifkan mikrofon (${err?.message || 'Periksa perangkat mic'}), atau gunakan Mode Ketik (Fallback).`,
+        });
+      }
+    } finally {
+      setIsTestingMic(false);
+    }
+  };
 
   // Timer sesi
   useEffect(() => {
@@ -253,7 +367,8 @@ export const InterviewRoom: React.FC<InterviewRoomProps> = ({
       const utterance = new SpeechSynthesisUtterance(cleaned);
       utterance.lang = 'id-ID';
 
-      const isFemalePersona = persona.id === 'sarah' || persona.gender === 'female';
+      const isFemalePersona =
+        persona.id === 'friendly' || persona.name.toLowerCase().includes('sarah');
       const voices = window.speechSynthesis.getVoices();
       const matched = voices.find((v) => {
         const n = v.name.toLowerCase();
@@ -292,39 +407,95 @@ export const InterviewRoom: React.FC<InterviewRoomProps> = ({
     }
   };
 
-  // Keyboard shortcut: tahan Spasi untuk Push-To-Talk
+  // Global listeners: Spacebar PTT + window mouseup/touchend/blur safety net
   useEffect(() => {
+    const isTypingTarget = (el: HTMLElement | null) => {
+      if (!el) return false;
+      return (
+        el.tagName === 'INPUT' ||
+        el.tagName === 'TEXTAREA' ||
+        el.tagName === 'SELECT' ||
+        el.isContentEditable
+      );
+    };
+
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !e.repeat && agentState === 'listening' && !isRecording) {
-        const target = e.target as HTMLElement;
-        if (target.tagName !== 'INPUT' && target.tagName !== 'TEXTAREA') {
-          e.preventDefault();
-          startRecording();
-        }
+      if (e.code === 'Space' && !e.repeat) {
+        const target = e.target as HTMLElement | null;
+        if (isTypingTarget(target)) return;
+        e.preventDefault();
+        startRecordingRef.current();
       }
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && isRecording) {
+      if (e.code === 'Space' && (isHoldingRef.current || isRecordingRef.current)) {
+        const target = e.target as HTMLElement | null;
+        if (isTypingTarget(target)) return;
         e.preventDefault();
-        stopRecordingAndSend();
+        stopRecordingRef.current();
+      }
+    };
+
+    const handleGlobalRelease = () => {
+      if (isHoldingRef.current || isRecordingRef.current) {
+        stopRecordingRef.current();
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('mouseup', handleGlobalRelease);
+    window.addEventListener('touchend', handleGlobalRelease);
+    window.addEventListener('blur', handleGlobalRelease);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('mouseup', handleGlobalRelease);
+      window.removeEventListener('touchend', handleGlobalRelease);
+      window.removeEventListener('blur', handleGlobalRelease);
     };
-  }, [agentState, isRecording]);
+  }, []);
 
   const startRecording = async () => {
-    if (agentState !== 'listening') return;
+    if (
+      agentStateRef.current !== 'listening' ||
+      isRecordingRef.current ||
+      isStartingRef.current ||
+      mediaRecorderRef.current?.state === 'recording'
+    ) {
+      return;
+    }
+
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setMicPermission('unsupported');
+      setMicNotice({
+        type: 'error',
+        text: 'Browser tidak mendukung perekaman audio. Silakan gunakan Mode Ketik (Fallback).',
+      });
+      return;
+    }
+
+    isHoldingRef.current = true;
+    isStartingRef.current = true;
+    setMicNotice(null);
     stopAudioPlayback();
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      setMicPermission('granted');
+
+      // Jika tombol/Spasi sudah dilepas saat popup izin browser muncul atau state berubah, batalkan bersih
+      if (!isHoldingRef.current || agentStateRef.current !== 'listening') {
+        stream.getTracks().forEach((track) => track.stop());
+        isStartingRef.current = false;
+        setMicNotice({
+          type: 'info',
+          text: 'Izin mikrofon aktif! Silakan tahan tombol mikrofon atau [Spasi] lagi untuk mulai merekam.',
+        });
+        return;
+      }
+
       audioStreamRef.current = stream;
 
       const mimeType = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find(
@@ -343,71 +514,146 @@ export const InterviewRoom: React.FC<InterviewRoomProps> = ({
         }
       };
 
+      recordingStartedAtRef.current = performance.now();
       recorder.start(100);
+      isRecordingRef.current = true;
+      isStartingRef.current = false;
       setIsRecording(true);
       startVisualizer(stream);
     } catch (err: any) {
-      alert('Gagal mengakses mikrofon: ' + (err.message || err));
+      isHoldingRef.current = false;
+      isStartingRef.current = false;
+      isRecordingRef.current = false;
+      setIsRecording(false);
+      const name = err?.name || '';
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        setMicPermission('denied');
+        setMicNotice({
+          type: 'error',
+          text: 'Izin mikrofon ditolak browser. Aktifkan izin mic atau gunakan Mode Ketik (Fallback) di bawah.',
+        });
+      } else {
+        setMicNotice({
+          type: 'error',
+          text: 'Gagal mengakses mikrofon: ' + (err?.message || err),
+        });
+      }
     }
   };
 
   const stopRecordingAndSend = () => {
-    if (!isRecording || !mediaRecorderRef.current) return;
+    isHoldingRef.current = false;
 
+    const recorder = mediaRecorderRef.current;
+    if (!isRecordingRef.current || !recorder || recorder.state === 'inactive') {
+      return;
+    }
+
+    isRecordingRef.current = false;
     setIsRecording(false);
     stopVisualizer();
 
-    const recorder = mediaRecorderRef.current;
+    const durationMs = performance.now() - recordingStartedAtRef.current;
+
     recorder.onstop = async () => {
       cleanupMediaStream();
+      mediaRecorderRef.current = null;
       const mime = recorder.mimeType || 'audio/webm';
-      const audioBlob = new Blob(audioChunksRef.current, { type: mime });
+      const chunks = audioChunksRef.current;
+      audioChunksRef.current = [];
+      const audioBlob = new Blob(chunks, { type: mime });
 
-      if (audioBlob.size < 1000) {
-        // Terlalu pendek
+      if (durationMs < 600 || audioBlob.size < 3000) {
+        setMicNotice({
+          type: 'warn',
+          text: 'Rekaman terlalu singkat. Tahan tombol atau [Spasi] minimal 0,6 detik saat berbicara.',
+        });
         return;
       }
 
       await sendTurnToBackend(audioBlob, mime.includes('mp4') ? 'answer.m4a' : 'answer.webm');
     };
 
-    recorder.stop();
+    try {
+      recorder.stop();
+    } catch {
+      cleanupMediaStream();
+      mediaRecorderRef.current = null;
+    }
+  };
+
+  startRecordingRef.current = startRecording;
+  stopRecordingRef.current = stopRecordingAndSend;
+
+  const applyTurnResponse = async (resp: {
+    user_text: string;
+    ai_text: string;
+    ai_audio_b64: string | null;
+    llm_provider: string;
+    finished: boolean;
+    latency_ms?: { stt_ms: number; llm_ms: number; tts_ms: number };
+  }) => {
+    // Tambahkan jawaban user & pertanyaan baru AI ke transkrip
+    setTurns((prev) => [
+      ...prev,
+      {
+        role: 'user',
+        text: resp.user_text,
+        latency_ms: resp.latency_ms,
+      },
+      {
+        role: 'ai',
+        text: resp.ai_text,
+        llm_provider: resp.llm_provider,
+      },
+    ]);
+
+    setCurrentAiQuestion(resp.ai_text);
+    setCurrentAiAudioB64(resp.ai_audio_b64);
+    setLiveTranscript('');
+
+    if (resp.finished) {
+      // Sesi telah selesai otomatis dari server (mencapai batas turn)
+      await handleFinishSession();
+    } else {
+      playAiVoice(resp.ai_text, resp.ai_audio_b64);
+    }
   };
 
   const sendTurnToBackend = async (blob: Blob, filename: string) => {
     if (!sessionId) return;
 
     setAgentState('analyzing');
+    setMicNotice(null);
     try {
       const resp = await submitTurn(sessionId, blob, true, filename);
-
-      // Tambahkan jawaban user & pertanyaan baru AI ke transkrip
-      setTurns((prev) => [
-        ...prev,
-        {
-          role: 'user',
-          text: resp.user_text,
-          latency_ms: resp.latency_ms,
-        },
-        {
-          role: 'ai',
-          text: resp.ai_text,
-          llm_provider: resp.llm_provider,
-        },
-      ]);
-
-      setCurrentAiQuestion(resp.ai_text);
-      setCurrentAiAudioB64(resp.ai_audio_b64);
-      setLiveTranscript('');
-
-      if (resp.finished) {
-        // Sesi telah selesai otomatis dari server (mencapai batas turn)
-        await handleFinishSession();
-      } else {
-        playAiVoice(resp.ai_text, resp.ai_audio_b64);
-      }
+      await applyTurnResponse(resp);
     } catch (err: any) {
-      alert('Gagal mengirim audio ke server: ' + (err.message || err));
+      setMicNotice({
+        type: 'error',
+        text: 'Gagal memproses audio: ' + (err?.message || err) + '. Anda bisa mengulang atau memakai Mode Ketik.',
+      });
+      setAgentState('listening');
+    }
+  };
+
+  const handleTextSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = textAnswer.trim();
+    if (!sessionId || !trimmed || agentState !== 'listening') return;
+
+    stopAudioPlayback();
+    setAgentState('analyzing');
+    setMicNotice(null);
+    try {
+      const resp = await submitTextTurn(sessionId, trimmed, true);
+      setTextAnswer('');
+      await applyTurnResponse(resp);
+    } catch (err: any) {
+      setMicNotice({
+        type: 'error',
+        text: 'Gagal mengirim jawaban teks: ' + (err?.message || err),
+      });
       setAgentState('listening');
     }
   };
@@ -452,37 +698,40 @@ export const InterviewRoom: React.FC<InterviewRoomProps> = ({
           'Sesi wawancara telah selesai dievaluasi secara komprehensif.',
         strengths: backendReport.strengths || [],
         weaknesses: backendReport.weaknesses || [],
-        exchanges: (backendReport.per_answer || []).map((ans, idx) => ({
-          questionId: idx + 1,
-          question: ans.question,
-          candidateAnswerTranscript: ans.answer_summary,
-          durationSeconds: 30,
-          wpm: backendReport.delivery?.overall?.wpm || 135,
-          fillerWords: [],
-          fillerCount: 0,
-          silenceRatio:
-            backendReport.delivery?.overall?.acoustic_silence_ratio != null
-              ? Math.round(backendReport.delivery.overall.acoustic_silence_ratio * 100)
-              : 15,
-          technicalAccuracy:
-            (backendReport.scores?.ketepatan_teknis ?? 8) * 10,
-          starCompliance: {
-            situation: ans.star?.situation ?? true,
-            task: ans.star?.task ?? true,
-            action: ans.star?.action ?? true,
-            result: ans.star?.result ?? true,
-            score: 85,
-          },
-          huggingFaceRelevanceScore:
-            backendReport.semantic_relevance_score != null
-              ? Math.round(backendReport.semantic_relevance_score)
-              : 80,
-          interviewerFeedback: ans.feedback,
-          optimalAnswerExample: ans.better_answer || '',
-        })),
+        exchanges: (backendReport.per_answer || []).map((ans, idx) => {
+          const perQScore =
+            backendReport.per_question?.[idx]?.semantic_score ??
+            ans.semantic_score ??
+            backendReport.semantic_relevance_score;
+          return {
+            questionId: idx + 1,
+            question: ans.question,
+            candidateAnswerTranscript: ans.answer_summary,
+            durationSeconds: 30,
+            wpm: backendReport.delivery?.overall?.wpm || 135,
+            fillerWords: [],
+            fillerCount: 0,
+            silenceRatio:
+              backendReport.delivery?.overall?.acoustic_silence_ratio != null
+                ? Math.round(backendReport.delivery.overall.acoustic_silence_ratio * 100)
+                : 15,
+            technicalAccuracy:
+              (backendReport.scores?.ketepatan_teknis ?? 8) * 10,
+            starCompliance: {
+              situation: ans.star?.situation ?? true,
+              task: ans.star?.task ?? true,
+              action: ans.star?.action ?? true,
+              result: ans.star?.result ?? true,
+              score: 85,
+            },
+            huggingFaceRelevanceScore:
+              perQScore != null ? Math.round(perQScore) : 80,
+            interviewerFeedback: ans.feedback,
+            optimalAnswerExample: ans.better_answer || '',
+          };
+        }),
       };
 
-      onFinishInterview(mappedReport);
       onFinishInterview(mappedReport, backendReport);
     } catch (err: any) {
       alert('Gagal menghasilkan rapor dari backend: ' + (err.message || err));
@@ -676,7 +925,6 @@ export const InterviewRoom: React.FC<InterviewRoomProps> = ({
 
           {/* Re-listen button */}
           <button
-            onClick={() => playAiVoice(currentAiQuestion, null)}
             onClick={() => playAiVoice(currentAiQuestion, currentAiAudioB64)}
             className="w-full py-2.5 px-3 text-xs font-mono uppercase tracking-wider text-slate-300 hover:text-white bg-white/[0.03] border border-white/10 rounded-xl hover:bg-white/[0.06] transition-colors flex items-center justify-center gap-2"
           >
@@ -705,7 +953,7 @@ export const InterviewRoom: React.FC<InterviewRoomProps> = ({
 
           {/* Push-to-Talk Terminal */}
           <div className="rounded-2xl bg-gradient-to-b from-white/[0.04] to-white/[0.01] border border-white/10 p-6 sm:p-8">
-            <div className="flex items-center justify-between mb-5">
+            <div className="flex items-center justify-between mb-4">
               <div className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
                 KONTROL SUARA PUSH-TO-TALK
               </div>
@@ -714,13 +962,62 @@ export const InterviewRoom: React.FC<InterviewRoomProps> = ({
               </div>
             </div>
 
+            {/* Pre-flight Mic Permission Banner */}
+            <div
+              className={`mb-5 px-3.5 py-2.5 rounded-xl border flex flex-wrap items-center justify-between gap-3 text-xs ${
+                micPermission === 'granted'
+                  ? 'bg-emerald-500/[0.06] border-emerald-500/20 text-emerald-300'
+                  : micPermission === 'denied' || micPermission === 'unsupported'
+                  ? 'bg-rose-500/[0.08] border-rose-500/30 text-rose-200'
+                  : 'bg-amber-500/[0.08] border-amber-500/30 text-amber-200'
+              }`}
+            >
+              <div className="flex items-center gap-2 font-mono text-[11px]">
+                {micPermission === 'granted' ? (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>MIKROFON AKTIF &amp; SIAP</span>
+                  </>
+                ) : (
+                  <>
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {micPermission === 'denied'
+                        ? 'Izin mikrofon diblokir browser. Aktifkan di ikon gembok URL atau gunakan Mode Ketik.'
+                        : micPermission === 'unsupported'
+                        ? 'Perangkat tidak mendukung mic browser. Gunakan Mode Ketik.'
+                        : 'Aktifkan izin mikrofon dulu sebelum menahan Push-to-Talk / [Spasi].'}
+                    </span>
+                  </>
+                )}
+              </div>
+
+              {micPermission !== 'granted' && micPermission !== 'unsupported' && (
+                <button
+                  type="button"
+                  onClick={handleActivateMic}
+                  disabled={isTestingMic}
+                  className="px-3 py-1 rounded-lg bg-white text-black font-mono text-[10px] font-bold uppercase tracking-wider hover:bg-slate-200 disabled:opacity-50 transition-colors"
+                >
+                  {isTestingMic ? 'Mengecek...' : 'Aktifkan & Tes Mikrofon'}
+                </button>
+              )}
+            </div>
+
             <div className="flex flex-col sm:flex-row items-center gap-6">
               {/* Push-to-Talk Button */}
               <button
+                type="button"
                 onMouseDown={startRecording}
                 onMouseUp={stopRecordingAndSend}
-                onTouchStart={startRecording}
-                onTouchEnd={stopRecordingAndSend}
+                onTouchStart={(e) => {
+                  e.preventDefault();
+                  startRecording();
+                }}
+                onTouchEnd={(e) => {
+                  e.preventDefault();
+                  stopRecordingAndSend();
+                }}
                 disabled={agentState !== 'listening'}
                 className={`w-24 h-24 rounded-full flex flex-col items-center justify-center transition-all select-none shrink-0 ${
                   isRecording
@@ -748,6 +1045,55 @@ export const InterviewRoom: React.FC<InterviewRoomProps> = ({
                   SHORTCUT: TEKAN &amp; TAHAN [SPASI] PADA KEYBOARD
                 </div>
               </div>
+            </div>
+
+            {/* Inline Mic / Turn Notice */}
+            {micNotice && (
+              <div
+                className={`mt-4 px-3.5 py-2.5 rounded-xl border text-xs flex items-center gap-2 ${
+                  micNotice.type === 'error'
+                    ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                    : micNotice.type === 'warn'
+                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                    : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                }`}
+              >
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{micNotice.text}</span>
+              </div>
+            )}
+
+            {/* Mode Ketik (Fallback Darurat) */}
+            <div className="mt-5 pt-4 border-t border-white/[0.06]">
+              <button
+                type="button"
+                onClick={() => setShowTextFallback((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-slate-400 hover:text-white transition-colors"
+              >
+                <Keyboard className="w-3.5 h-3.5" />
+                <span>{showTextFallback ? 'Tutup Mode Ketik (Fallback)' : 'Kendala Mic? Mode Ketik (Fallback)'}</span>
+              </button>
+
+              {showTextFallback && (
+                <form onSubmit={handleTextSubmit} className="mt-3 flex flex-col sm:flex-row gap-2">
+                  <textarea
+                    value={textAnswer}
+                    onChange={(e) => setTextAnswer(e.target.value)}
+                    placeholder="Ketik jawaban Anda di sini jika mikrofon bermasalah..."
+                    rows={2}
+                    disabled={agentState !== 'listening'}
+                    className="flex-1 rounded-xl bg-black/40 border border-white/15 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-white/40 disabled:opacity-50"
+                  />
+                  <button
+                    type="submit"
+                    disabled={agentState !== 'listening' || !textAnswer.trim()}
+                    className="px-4 py-2 rounded-xl bg-white text-black font-mono text-xs font-bold uppercase tracking-wider hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center justify-center gap-1.5 shrink-0"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Kirim Jawaban</span>
+                  </button>
+                </form>
+              )}
             </div>
 
             {/* Conversation History & Latency Badges */}

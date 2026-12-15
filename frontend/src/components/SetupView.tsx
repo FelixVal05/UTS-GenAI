@@ -11,7 +11,9 @@ import {
   Volume2,
   AlertCircle,
   Loader2,
+  Cpu,
 } from 'lucide-react';
+import { LlmProviderOption } from '../services/api.ts';
 import {
   CandidateCV,
   InterviewerPersona,
@@ -34,6 +36,7 @@ export interface SetupFormData {
   scenario: string;
   persona: 'ramah' | 'netral' | 'tegas';
   language: 'id' | 'en';
+  llm_provider: LlmProviderOption;
   github: string;
   job_url: string;
   job_text: string;
@@ -474,6 +477,42 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 </div>
               );
             })}
+          </div>
+
+          {/* Engine LLM Switcher */}
+          <div className="mt-6 pt-5 border-t border-white/[0.08] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs font-mono text-slate-300">
+              <Cpu className="w-4 h-4 text-emerald-400 shrink-0" />
+              <div>
+                <div className="uppercase font-bold text-white tracking-wider">Engine LLM</div>
+                <div className="text-[11px] text-slate-400 font-light">
+                  Pilih mesin penalaran Planner, Interviewer &amp; Evaluator (otomatis fallback jika offline)
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 bg-black/40 p-1 rounded-xl border border-white/10">
+              {(
+                [
+                  { id: 'auto', label: 'Auto (Gemini → Groq)' },
+                  { id: 'groq', label: 'Groq OSS-120B' },
+                  { id: 'ollama', label: 'Ollama Petra gpu1 (Llama 3.1)' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onChangeFormData({ llm_provider: opt.id })}
+                  className={`px-3 py-1.5 rounded-lg text-[11px] font-mono transition-all ${
+                    (formData.llm_provider || 'auto') === opt.id
+                      ? 'bg-white text-black font-bold shadow'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 

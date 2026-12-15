@@ -4,7 +4,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from sqlalchemy.orm import Session
 
 from ..db import get_db
@@ -38,7 +38,8 @@ def _history(s: InterviewSession) -> list[dict]:
 def _ai_reply(db: Session, s: InterviewSession) -> tuple[Turn, str]:
     ai_done = sum(1 for t in s.turns if t.role == "ai")
     system = build_system_prompt(s, ai_done)
-    text, provider = llm.chat(system, _history(s))
+    pref = getattr(s, "llm_provider", "auto") or "auto"
+    text, provider = llm.chat(system, _history(s), preferred_provider=pref)
     turn = Turn(session_id=s.id, role="ai", text=text)
     db.add(turn)
     if ai_done + 1 > MAX_QUESTIONS:
@@ -106,7 +107,8 @@ def start_interview(
 @router.post("/{session_id}/turn")
 def user_turn(
     session_id: str,
-    file: UploadFile = File(..., description="Rekaman suara user (webm/mp3/m4a/wav)"),
+    file: UploadFile | None = File(None, description="Rekaman suara user (webm/mp3/m4a/wav)"),
+    text_override: str | None = Form(None, description="Fallback jawaban teks jika tidak mengirim file audio"),
     audio: bool = Query(True),
     db: Session = Depends(get_db),
 ):
@@ -116,49 +118,69 @@ def user_turn(
     if not s.turns:
         raise HTTPException(400, "Panggil /start dulu")
 
-    data = file.file.read()
-    if not data:
-        raise HTTPException(400, "File audio kosong")
-    if len(data) > 25 * 1024 * 1024:
-        raise HTTPException(400, "Audio maksimal 25 MB")
-
-    filename = file.filename or "audio.webm"
-    if not Path(filename).suffix:
-        filename += ".webm"
-
-    # 1) STT
-    t_stt = time.perf_counter()
-    try:
-        tr = stt.transcribe(data, filename, s.language, prompt=_stt_hint(s))
-    except Exception as e:
-        raise HTTPException(502, f"STT gagal: {e}")
-    stt_ms = round((time.perf_counter() - t_stt) * 1000)
-    if not tr["text"]:
-        raise HTTPException(422, "Suara tidak terdeteksi, coba ulangi")
-
-    # Analisis audio opsional (tidak boleh menghambat /turn): emosi HF jalan paralel
-    tone_future = _pool.submit(semantic.analyze_audio_emotion, data)
-    silence_ratio = audio_metrics.acoustic_silence_ratio(data)
-    try:
-        voice_tone = tone_future.result(timeout=8)
-    except Exception:
-        voice_tone = None
-
-    db.add(
-        Turn(
-            session_id=s.id,
-            role="user",
-            text=tr["text"],
-            audio_seconds=tr["duration"],
-            metrics={  # dipakai metrik penyampaian
-                "words": tr["words"],
-                "acoustic_silence_ratio": silence_ratio,
-                "voice_tone": voice_tone,
-            },
+    override_clean = (text_override or "").strip()
+    if override_clean:
+        user_text = override_clean
+        stt_ms = 0
+        db.add(
+            Turn(
+                session_id=s.id,
+                role="user",
+                text=user_text,
+                audio_seconds=None,
+                metrics={"source": "text_fallback"},
+            )
         )
-    )
-    db.commit()
-    db.refresh(s)
+        db.commit()
+        db.refresh(s)
+    else:
+        if file is None:
+            raise HTTPException(400, "Kirim file audio atau isi text_override")
+
+        data = file.file.read()
+        if not data:
+            raise HTTPException(400, "File audio kosong")
+        if len(data) > 25 * 1024 * 1024:
+            raise HTTPException(400, "Audio maksimal 25 MB")
+
+        filename = file.filename or "audio.webm"
+        if not Path(filename).suffix:
+            filename += ".webm"
+
+        # 1) STT
+        t_stt = time.perf_counter()
+        try:
+            tr = stt.transcribe(data, filename, s.language, prompt=_stt_hint(s))
+        except Exception as e:
+            raise HTTPException(502, f"STT gagal: {e}")
+        stt_ms = round((time.perf_counter() - t_stt) * 1000)
+        if not tr["text"]:
+            raise HTTPException(422, "Suara tidak terdeteksi, coba ulangi")
+
+        # Analisis audio opsional (tidak boleh menghambat /turn): emosi HF jalan paralel
+        tone_future = _pool.submit(semantic.analyze_audio_emotion, data)
+        silence_ratio = audio_metrics.acoustic_silence_ratio(data)
+        try:
+            voice_tone = tone_future.result(timeout=8)
+        except Exception:
+            voice_tone = None
+
+        user_text = tr["text"]
+        db.add(
+            Turn(
+                session_id=s.id,
+                role="user",
+                text=user_text,
+                audio_seconds=tr["duration"],
+                metrics={  # dipakai metrik penyampaian
+                    "words": tr["words"],
+                    "acoustic_silence_ratio": silence_ratio,
+                    "voice_tone": voice_tone,
+                },
+            )
+        )
+        db.commit()
+        db.refresh(s)
 
     # 2) LLM + 3) TTS
     t_llm = time.perf_counter()
@@ -173,7 +195,7 @@ def user_turn(
     tts_ms = round((time.perf_counter() - t_tts) * 1000)
 
     return {
-        "user_text": tr["text"],
+        "user_text": user_text,
         "ai_text": turn.text,
         "ai_audio_b64": audio_b64,
         "llm_provider": provider,

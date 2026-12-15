@@ -63,20 +63,27 @@ def _job_context(job) -> str:
     return "Syarat lowongan: " + "; ".join(str(p) for p in parts) if parts else ""
 
 
-def _semantic_relevance(session, job) -> float | None:
-    """Rata-rata kemiripan semantik tiap jawaban user vs (pertanyaan + syarat lowongan)."""
+def _compute_per_question_semantics(session, job) -> tuple[float | None, list[dict]]:
+    """Hitung relevansi semantik per pertanyaan via Qdrant/embedding dan rata-rata sesinya."""
     ctx_job = _job_context(job)
-    scores = []
+    scores: list[float] = []
+    per_question: list[dict] = []
     last_q = ""
+    q_idx = 0
     turns = _evaluated_turns(session)
     for t in turns:
         if t.role == "ai":
             last_q = t.text
         elif t.role == "user" and (t.text or "").strip():
-            s = semantic.compute_similarity(t.text, f"{last_q}\n{ctx_job}".strip())
+            q_idx += 1
+            s = semantic.index_answer_and_score(
+                str(session.id), q_idx, last_q, t.text, ctx_job
+            )
             if s is not None:
                 scores.append(s)
-    return round(sum(scores) / len(scores), 1) if scores else None
+            per_question.append({"turn": q_idx, "question": last_q, "semantic_score": s})
+    avg = round(sum(scores) / len(scores), 1) if scores else None
+    return avg, per_question
 
 
 def evaluate(session, delivery: dict) -> dict:
@@ -102,14 +109,40 @@ TRANSKRIP:
 DATA PENYAMPAIAN AUDIO (hasil hitung otomatis):
 {json.dumps(delivery.get("overall"), ensure_ascii=False)}
 """
+    pref = getattr(session, "llm_provider", "auto") or "auto"
     text, provider = llm.chat(
-        SYSTEM, [{"role": "user", "content": user_msg}], temperature=0.2
+        SYSTEM,
+        [{"role": "user", "content": user_msg}],
+        temperature=0.2,
+        preferred_provider=pref,
     )
     report = _parse_json(text)
     report["delivery"] = delivery
     tone = (delivery.get("overall") or {}).get("voice_tone_indicator")
     if tone:
         delivery["voice_tone_indicator"] = tone
-    report["semantic_relevance_score"] = _semantic_relevance(session, job)
+
+    try:
+        semantic.index_session_knowledge(
+            str(session.id), session.cv_text or "", session.job_text or ""
+        )
+    except Exception as e:
+        print(f"[evaluator] index_session_knowledge dilewati: {e}")
+
+    avg_score, per_q_scores = _compute_per_question_semantics(session, job)
+    per_answer = report.get("per_answer")
+    if not isinstance(per_answer, list):
+        per_answer = []
+        report["per_answer"] = per_answer
+    for idx, item in enumerate(per_answer):
+        if isinstance(item, dict):
+            item["semantic_score"] = (
+                per_q_scores[idx]["semantic_score"]
+                if idx < len(per_q_scores)
+                else avg_score
+            )
+    report["per_question"] = per_answer
+    report["semantic_relevance_score"] = avg_score
+    report["vector_store"] = semantic.qdrant_status()
     report["evaluator_llm"] = provider
     return report

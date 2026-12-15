@@ -32,6 +32,7 @@ import {
   BackendSession,
   BackendPlan,
   BackendReport,
+  LlmProviderOption,
 } from './services/api.ts';
 
 export default function App() {
@@ -66,6 +67,7 @@ export default function App() {
     scenario: SAMPLE_JOBS[0].title,
     persona: 'netral',
     language: 'id',
+    llm_provider: 'auto',
     github: SAMPLE_CVS[0].githubUsername,
     job_url: SAMPLE_JOBS[0].url,
     job_text: '',
@@ -127,6 +129,7 @@ export default function App() {
         scenario: formData.scenario || selectedJob.title || 'Wawancara Teknis',
         persona: formData.persona,
         language: formData.language,
+        llm_provider: formData.llm_provider,
         github: formData.github,
         job_url: formData.job_url,
         job_text: formData.job_text,

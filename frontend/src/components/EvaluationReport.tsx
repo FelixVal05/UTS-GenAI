@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Download,
   RotateCcw,
@@ -12,9 +12,10 @@ import {
   FileCheck,
   Target,
   GitBranch,
+  Database,
 } from 'lucide-react';
 import { EvaluationReportData } from '../types.ts';
-import { BackendPlan, BackendReport } from '../services/api.ts';
+import { BackendPlan, BackendReport, VectorStoreStatus, getHealth } from '../services/api.ts';
 import {
   extractCandidateName,
   parseJobRoleAndCompany,
@@ -61,6 +62,23 @@ export const EvaluationReport: React.FC<EvaluationReportProps> = ({
   const skillGaps = backendPlan?.skill_gaps || [];
   const claims = backendPlan?.claims || [];
 
+  const [vectorStore, setVectorStore] = useState<VectorStoreStatus | null>(
+    backendReport?.vector_store || backendPlan?.vector_store || null
+  );
+
+  useEffect(() => {
+    const existing = backendReport?.vector_store || backendPlan?.vector_store;
+    if (existing) {
+      setVectorStore(existing);
+      return;
+    }
+    getHealth()
+      .then((h) => {
+        if (h.qdrant) setVectorStore(h.qdrant);
+      })
+      .catch(() => {});
+  }, [backendReport?.vector_store, backendPlan?.vector_store]);
+
   // Resolusi nama kandidat dan perusahaan secara dinamis
   const resolvedCandidateName = extractCandidateName(
     null,
@@ -92,9 +110,17 @@ export const EvaluationReport: React.FC<EvaluationReportProps> = ({
           <h1 className="text-3xl sm:text-4xl font-black uppercase tracking-tight text-white mt-1">
             HASIL EVALUASI: {resolvedCandidateName}
           </h1>
-          <div className="text-xs font-mono text-slate-400 mt-1">
-            POSISI: <strong className="text-white">{resolvedRole}</strong> &middot;{' '}
-            <strong className="text-white">{companyName}</strong> &middot; TANGGAL: {report.date}
+          <div className="text-xs font-mono text-slate-400 mt-1 flex flex-wrap items-center gap-2">
+            <span>
+              POSISI: <strong className="text-white">{resolvedRole}</strong> &middot;{' '}
+              <strong className="text-white">{companyName}</strong> &middot; TANGGAL: {report.date}
+            </span>
+            {vectorStore?.active && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono uppercase bg-emerald-500/10 text-emerald-300 border border-emerald-500/30">
+                <Database className="w-3 h-3" />
+                <span>Vector DB: Qdrant Active</span>
+              </span>
+            )}
           </div>
         </div>
 
@@ -417,8 +443,13 @@ export const EvaluationReport: React.FC<EvaluationReportProps> = ({
         </h2>
 
         <div className="space-y-4">
-          {report.exchanges.map((exchange) => {
+          {(report.exchanges || []).map((exchange, idx) => {
             const isExpanded = expandedExchangeId === exchange.questionId;
+            const rawSem =
+              backendReport?.per_question?.[idx]?.semantic_score ??
+              backendReport?.per_answer?.[idx]?.semantic_score ??
+              exchange.huggingFaceRelevanceScore;
+            const semScore = rawSem != null ? Math.round(rawSem) : null;
             return (
               <div
                 key={exchange.questionId}
@@ -439,7 +470,12 @@ export const EvaluationReport: React.FC<EvaluationReportProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-3 shrink-0">
+                  <div className="flex items-center gap-2.5 shrink-0 flex-wrap justify-end">
+                    {semScore != null && (
+                      <span className="px-2 py-0.5 rounded-md bg-blue-500/10 border border-blue-500/30 text-[10px] font-mono font-bold text-blue-300">
+                        SEMANTIK: {semScore}%
+                      </span>
+                    )}
                     <span className="text-xs font-mono font-bold text-white">
                       SKOR: {exchange.technicalAccuracy}%
                     </span>

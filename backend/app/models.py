@@ -18,6 +18,7 @@ class InterviewSession(Base):
     scenario: Mapped[str] = mapped_column(String(200))
     persona: Mapped[str] = mapped_column(String(20), default="netral")  # ramah | netral | tegas
     language: Mapped[str] = mapped_column(String(5), default="id")      # id | en
+    llm_provider: Mapped[str] = mapped_column(String(20), default="auto")  # auto | gemini | groq | ollama
     cv_text: Mapped[str] = mapped_column(Text, default="")
     job_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     job_text: Mapped[str | None] = mapped_column(Text, nullable=True)

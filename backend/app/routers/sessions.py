@@ -12,6 +12,7 @@ router = APIRouter(prefix="/sessions", tags=["sessions"])
 
 VALID_PERSONAS = {"ramah", "netral", "tegas"}
 VALID_LANGS = {"id", "en"}
+VALID_LLM_PROVIDERS = {"auto", "gemini", "groq", "ollama"}
 
 
 @router.post("")
@@ -19,6 +20,7 @@ async def create_session(
     scenario: str = Form(...),
     persona: str = Form("netral"),
     language: str = Form("id"),
+    llm_provider: str = Form("auto"),
     github: str = Form(""),
     job_url: str = Form(""),
     job_text: str = Form(""),
@@ -29,6 +31,9 @@ async def create_session(
         raise HTTPException(400, f"persona harus salah satu dari {VALID_PERSONAS}")
     if language not in VALID_LANGS:
         raise HTTPException(400, f"language harus salah satu dari {VALID_LANGS}")
+    llm_provider = (llm_provider or "auto").strip().lower()
+    if llm_provider not in VALID_LLM_PROVIDERS:
+        raise HTTPException(400, f"llm_provider harus salah satu dari {VALID_LLM_PROVIDERS}")
 
     cv_text = ""
     if cv is not None:
@@ -66,7 +71,8 @@ async def create_session(
             )
 
     session = InterviewSession(
-        scenario=scenario, persona=persona, language=language, cv_text=cv_text,
+        scenario=scenario, persona=persona, language=language,
+        llm_provider=llm_provider, cv_text=cv_text,
         job_url=job_url_final, job_text=job_text_final,
     )
     db.add(session)
@@ -78,6 +84,7 @@ async def create_session(
         "scenario": session.scenario,
         "persona": session.persona,
         "language": session.language,
+        "llm_provider": session.llm_provider,
         "cv_chars": len(cv_text),
         "job_chars": len(job_text_final),
         "status": session.status,
@@ -94,6 +101,7 @@ def get_session(session_id: str, db: Session = Depends(get_db)):
         "scenario": s.scenario,
         "persona": s.persona,
         "language": s.language,
+        "llm_provider": getattr(s, "llm_provider", "auto") or "auto",
         "status": s.status,
         "plan": s.plan,
         "report": s.report,

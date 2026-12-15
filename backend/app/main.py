@@ -4,11 +4,12 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from .config import settings
-from .db import Base, engine
+from .db import Base, engine, ensure_schema
 from .routers import sessions, interview
-from .services import semantic
+from .services import llm, semantic
 
 Base.metadata.create_all(bind=engine)
+ensure_schema()
 
 app = FastAPI(title="Simulacra API")
 
@@ -38,4 +39,8 @@ app.include_router(interview.router)
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "qdrant": semantic.qdrant_status(),
+        "llm_providers": llm.available_providers(),
+    }

@@ -1,9 +1,19 @@
 const API_BASE = (import.meta as any).env?.VITE_API_URL || 'http://localhost:8000';
 
+export type LlmProviderOption = 'auto' | 'gemini' | 'groq' | 'ollama';
+
+export interface VectorStoreStatus {
+  active: boolean;
+  mode: string;
+  collection: string;
+  vectors_count: number;
+}
+
 export interface CreateSessionParams {
   scenario: string;
   persona?: 'ramah' | 'netral' | 'tegas';
   language?: 'id' | 'en';
+  llm_provider?: LlmProviderOption;
   github?: string;
   job_url?: string;
   job_text?: string;
@@ -15,6 +25,7 @@ export interface BackendSession {
   scenario: string;
   persona: string;
   language: string;
+  llm_provider?: string;
   status: string;
   cv_chars?: number;
   job_chars?: number;
@@ -56,7 +67,12 @@ export interface BackendPlan {
       is_fork: boolean;
       last_push: string;
       readme_excerpt?: string;
+      inspected_files?: string[];
+      detected_dependencies?: string[];
+      top_dirs?: string[];
     }[];
+    all_detected_stack?: string[];
+    deep_inspection_enabled?: boolean;
     errors?: string[];
   };
   job?: {
@@ -69,6 +85,7 @@ export interface BackendPlan {
     error?: string;
   };
   semantic_match_score?: number | null;
+  vector_store?: VectorStoreStatus;
   planner_llm?: string;
   error?: string;
 }
@@ -116,6 +133,20 @@ export interface BackendReport {
     };
     feedback: string;
     better_answer?: string;
+    semantic_score?: number | null;
+  }[];
+  per_question?: {
+    question: string;
+    answer_summary: string;
+    star: {
+      situation: boolean;
+      task: boolean;
+      action: boolean;
+      result: boolean;
+    };
+    feedback: string;
+    better_answer?: string;
+    semantic_score?: number | null;
   }[];
   recommendations: string[];
   delivery?: {
@@ -142,7 +173,20 @@ export interface BackendReport {
     };
   };
   semantic_relevance_score?: number | null;
+  vector_store?: VectorStoreStatus;
   evaluator_llm?: string;
+}
+
+export async function getHealth(): Promise<{
+  status: string;
+  qdrant?: VectorStoreStatus;
+  llm_providers?: string[];
+}> {
+  const res = await fetch(`${API_BASE}/health`);
+  if (!res.ok) {
+    throw new Error(`Health check failed: ${res.status}`);
+  }
+  return res.json();
 }
 
 export async function createSession(params: CreateSessionParams): Promise<BackendSession> {
@@ -150,6 +194,7 @@ export async function createSession(params: CreateSessionParams): Promise<Backen
   fd.append('scenario', params.scenario);
   fd.append('persona', params.persona || 'netral');
   fd.append('language', params.language || 'id');
+  if (params.llm_provider) fd.append('llm_provider', params.llm_provider);
   if (params.github) fd.append('github', params.github);
   if (params.job_url) fd.append('job_url', params.job_url);
   if (params.job_text) fd.append('job_text', params.job_text);
@@ -234,6 +279,37 @@ export async function submitTurn(
 }> {
   const fd = new FormData();
   fd.append('file', audioBlob, filename);
+
+  const res = await fetch(`${API_BASE}/sessions/${sessionId.trim()}/turn?audio=${audio}`, {
+    method: 'POST',
+    body: fd,
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(typeof err.detail === 'string' ? err.detail : JSON.stringify(err.detail));
+  }
+  return res.json();
+}
+
+export async function submitTextTurn(
+  sessionId: string,
+  text: string,
+  audio: boolean = true
+): Promise<{
+  user_text: string;
+  ai_text: string;
+  ai_audio_b64: string | null;
+  llm_provider: string;
+  finished: boolean;
+  latency_ms?: {
+    stt_ms: number;
+    llm_ms: number;
+    tts_ms: number;
+  };
+}> {
+  const fd = new FormData();
+  fd.append('text_override', text);
 
   const res = await fetch(`${API_BASE}/sessions/${sessionId.trim()}/turn?audio=${audio}`, {
     method: 'POST',

@@ -1,0 +1,35 @@
+# Konfigurasi reverse proxy deployment Simulacra untuk server gpu3.petra.ac.id
+# Sesuaikan domain/subdomain dan path root sebelum digunakan di server produksi.
+
+[project]
+name = "simulacra"
+host = "gpu3.petra.ac.id"
+
+[services.simulacra-web]
+# Frontend React/Vite (production build atau preview server)
+port = 3000
+protocol = "http"
+public_path = "/"
+health_check = "/"
+command = "npm --prefix frontend run preview -- --host 0.0.0.0 --port 3000"
+
+[services.simulacra-web.env]
+# Arahkan frontend ke URL publik API backend di gpu3.petra.ac.id
+VITE_API_URL = "https://simulacra-api.gpu3.petra.ac.id"
+
+[services.simulacra-api]
+# Backend FastAPI (Uvicorn)
+port = 8000
+protocol = "http"
+public_path = "/"
+health_check = "/health"
+command = "backend/venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000"
+
+[services.simulacra-api.env]
+FRONTEND_ORIGIN = "https://simulacra.gpu3.petra.ac.id"
+OLLAMA_BASE_URL = "https://ollama.gpu1.petra.ac.id/ollama/v1"
+OLLAMA_MODEL = "llama3.1:latest"
+# Opsional: isi QDRANT_URL & QDRANT_API_KEY jika memakai Qdrant Cloud/Server terpisah;
+# biarkan kosong untuk mode persistent lokal di ./qdrant_data
+QDRANT_URL = ""
+QDRANT_API_KEY = ""
