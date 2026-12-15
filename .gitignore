@@ -11,3 +11,6 @@ frontend/dist/
 node_modules/
 qdrant_data/
 backend/qdrant_data/
+
+# File CV user (data pribadi) — fitur Admin
+backend/storage/
